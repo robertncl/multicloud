@@ -1,196 +1,150 @@
-# Multi-Cloud Kubernetes Cluster Management Setup Guide
+# Setup guide
 
-This guide explains how to set up and configure the GitHub Actions workflow for managing Kubernetes clusters across multiple cloud platforms (AKS, EKS, GKE, OpenShift).
+No long-lived cloud keys are stored in GitHub. Workflows prove their identity
+with short-lived OIDC tokens, and each cloud trusts only a specific GitHub
+environment. Do the steps in order: until step 3 is done, workflows have no
+access to anything.
 
-## Prerequisites
+## 1. Protect the repository
 
-Before using this workflow, ensure you have:
-
-1. **GitHub Repository**: A GitHub repository with Actions enabled
-2. **Cloud Platform Accounts**: Active accounts on Azure, AWS, and/or Google Cloud
-3. **On-Premises OpenShift Cluster**: Access to an OpenShift cluster with API access
-4. **Required Permissions**: Appropriate permissions to create/manage Kubernetes clusters
-
-## Required GitHub Secrets
-
-You need to configure the following secrets in your GitHub repository:
-
-### Azure (AKS) Secrets
-- `AZURE_CREDENTIALS`: Service principal credentials in JSON format
-- `AZURE_RESOURCE_GROUP`: Name of the Azure resource group
-
-### AWS (EKS) Secrets
-- `AWS_ACCESS_KEY_ID`: AWS access key ID
-- `AWS_SECRET_ACCESS_KEY`: AWS secret access key
-
-### Google Cloud (GKE) Secrets
-- `GCP_SA_KEY`: Service account key in JSON format
-
-### On-Premises OpenShift Secrets
-- `OPENSHIFT_SERVER`: OpenShift cluster server URL (e.g., https://api.openshift.example.com:6443)
-- `OPENSHIFT_TOKEN`: OpenShift authentication token
-- `OPENSHIFT_PROJECT`: Default project name for operations
-
-## Setting Up Cloud Credentials
-
-### Azure Setup
-1. Create a service principal:
 ```bash
-az ad sp create-for-rbac --name "github-actions" --role contributor \
-    --scopes /subscriptions/{subscription-id}/resourceGroups/{resource-group} \
-    --sdk-auth
+./scripts/setup-github-protection.sh
 ```
 
-2. Copy the JSON output and add it as `AZURE_CREDENTIALS` secret
+This requires pull requests and passing CI on the default branch, creates all
+deployment environments (limited to the default branch, with a reviewer for
+every Terraform apply and every staging or production deployment), generates
+`TF_PLAN_KEY`, and requires SHA-pinned actions. With more than one maintainer, run
+it with `REQUIRED_APPROVALS=1 PREVENT_SELF_REVIEW=true`.
 
-### AWS Setup
-1. Create an IAM user with EKS permissions:
-```json
-{
-    "Version": "2012-10-17",
-    "Statement": [
-        {
-            "Effect": "Allow",
-            "Action": [
-                "eks:*",
-                "ec2:*",
-                "iam:*",
-                "cloudformation:*"
-            ],
-            "Resource": "*"
-        }
-    ]
-}
-```
+| Environment | Used for | Cloud access |
+|---|---|---|
+| `tf-plan-<aks\|eks\|gke>-<env>` | Planning | Read only |
+| `tf-apply-<aks\|eks\|gke>-<env>` | Applying a reviewed plan | Manage that cluster and its network; cannot create roles |
+| `app-<aks\|eks\|gke\|openshift>-<env>` | Deploying the app | Find the cluster; one namespace inside it |
 
-2. Generate access keys and add them as secrets
+> Terraform plans are printed in the workflow log. While this repository is
+> public, so are those logs. Make it private before deploying anything real.
 
-### Google Cloud Setup
-1. Create a service account with GKE permissions:
+## 2. Bootstrap each cloud
+
+An administrator runs this once per cloud with their own credentials. It creates
+the OIDC trust, encrypted state storage and all IAM roles. Use a separate account,
+subscription or project for production, by setting `environments` in each.
+
 ```bash
-gcloud iam service-accounts create github-actions \
-    --display-name="GitHub Actions"
+# AWS
+cd terraform/bootstrap/aws
+terraform init && terraform apply -var state_bucket_name=<unique-name>
+
+# Azure (Owner on the subscription)
+cd terraform/bootstrap/azure
+az provider register -n Microsoft.ContainerService
+az provider register -n Microsoft.OperationalInsights
+export ARM_SUBSCRIPTION_ID=<subscription-id>
+terraform init && terraform apply -var state_storage_account_name=<uniquename>
+
+# Google Cloud: one project per environment
+cd terraform/bootstrap/gcp
+terraform init && terraform apply -var google_project_id=<project> -var 'environments=["development"]'
 ```
 
-2. Grant necessary roles:
+Bootstrap state is written locally. Keep it somewhere safe and encrypted; it is
+ignored by git.
+
+If the AWS account already has a GitHub OIDC provider, import it first:
+`terraform import aws_iam_openid_connect_provider.github <arn>`.
+
+## 3. Set the environment variables
+
+Each bootstrap prints the variables for each environment. None are secret. To load
+them:
+
 ```bash
-gcloud projects add-iam-policy-binding PROJECT_ID \
-    --member="serviceAccount:github-actions@PROJECT_ID.iam.gserviceaccount.com" \
-    --role="roles/container.admin"
+terraform output -json github_environment_variables |
+  jq -r 'to_entries[] | .key as $e | .value | to_entries[] | [$e, .key, .value] | @tsv' |
+  while IFS=$'\t' read -r env name value; do
+    gh variable set "$name" --env "$env" --body "$value" < /dev/null
+  done
 ```
 
-3. Download the key and add it as `GCP_SA_KEY` secret
+Then set these by hand:
 
-### On-Premises OpenShift Setup
-1. Access your OpenShift cluster and generate a token:
+| Variable | Where | Meaning |
+|---|---|---|
+| `TF_VAR_ADMIN_GROUP_OBJECT_IDS` | `tf-plan-aks-*` | **Required.** JSON list of Entra ID admin groups |
+| `TF_VAR_ADMIN_PRINCIPAL_ARNS` | `tf-plan-eks-*` | JSON list of IAM roles with cluster admin. Without it nobody can administer the cluster |
+| `TF_VAR_API_AUTHORIZED_CIDRS` | `tf-plan-*` | Optional JSON list of networks allowed to reach the Kubernetes API. Empty keeps it private |
+| `INGRESS_HOST` | `app-*` | Public DNS name of the app |
+| `DEPLOY_RUNNER` | Repository | Label of a self-hosted runner inside the network |
+| `CLUSTER_NAME` | Repository | Optional base name (default `multicloud-cluster`); must match the bootstrap |
+
+**Private API servers.** GitHub-hosted runners cannot reach a private API. Either run
+an ephemeral self-hosted runner in the network and set `DEPLOY_RUNNER`, or list
+known networks in `TF_VAR_API_AUTHORIZED_CIDRS`. Terraform itself only needs the
+cloud APIs. Self-hosted runners on a public repository are risky: use a runner
+group restricted to the deployment workflow, or make the repository private.
+
+## 4. Create a cluster
+
+Run **Terraform Multi-Cloud Deployment** with `plan`, then `apply`. Review the plan in
+the log before approving the `tf-apply-*` environment: exactly that plan is applied.
+
+Sizes live in `terraform/<cloud>/env/<environment>.tfvars`. To resize or upgrade
+Kubernetes, change them (or `kubernetes_version`) in a pull request, then apply.
+Production GKE clusters also have `deletion_protection`, which must be turned off in a
+pull request before `destroy`.
+
+## 5. Prepare the cluster
+
+A cluster admin applies the namespace guardrails once: restricted pod security,
+default-deny networking, quota, image policy, and the deployer's narrow role.
+
 ```bash
-oc login --username=<your-username> --password=<your-password> --server=<your-server>
-oc whoami --show-token
+PLATFORM=eks NAMESPACE=nodejs-app DEPLOYER_KIND=Group DEPLOYER_NAME=nodejs-app-deployers \
+  ./scripts/render-platform.sh | kubectl apply -f -
 ```
 
-2. Add the server URL and token as secrets:
-   - `OPENSHIFT_SERVER`: Your OpenShift API server URL
-   - `OPENSHIFT_TOKEN`: The token from the previous step
-   - `OPENSHIFT_PROJECT`: Default project name (e.g., "default")
+| Platform | `DEPLOYER_KIND` | `DEPLOYER_NAME` |
+|---|---|---|
+| `eks` | `Group` | `nodejs-app-deployers` |
+| `aks` | `User` | The environment's value in the `app_deployer_object_ids` output |
+| `gke` | `User` | `GCP_SERVICE_ACCOUNT` of the `app-gke-<env>` environment |
+| `openshift` | `ServiceAccount` | `github-deployer` |
 
-## GitHub Environments
+The app also needs:
 
-Create the following environments in your repository:
-- `azure`
-- `aws` 
-- `gcp`
-- `openshift`
+- An ingress controller in the `ingress-nginx` namespace. The upstream ingress-nginx
+  project has been retired, so use a maintained distribution or change
+  `ingressClassName` and the NetworkPolicy to match another controller.
+- cert-manager with a `letsencrypt-prod` ClusterIssuer that uses a **DNS-01** solver.
+  HTTP-01 solver pods are blocked by the namespace guardrails.
+- Pull access to the image: make the `multicloud-nodejs-app` package public, or attach
+  a pull secret to the `nodejs-app` service account.
 
-Each environment can have additional protection rules and secrets if needed.
+### OpenShift
 
-## Using the Workflow
+GitHub's OIDC tokens are not accepted by a default OpenShift installation, so this is
+the one stored credential. It belongs to a service account limited to one namespace,
+and it expires. Set `APP_NAMESPACE` on the environment if it is not `nodejs-app`.
+After applying the guardrails:
 
-### Manual Trigger
-1. Go to the "Actions" tab in your repository
-2. Select "Kubernetes Cluster Management"
-3. Click "Run workflow"
-4. Fill in the required parameters:
-   - **Operation**: create, update, or delete
-   - **Cloud Platform**: aks, eks, gke, openshift, or all
-   - **Cluster Name**: Name for your cluster/project
-   - **Region**: Cloud region (not applicable for OpenShift)
-   - **Node Count**: Number of nodes/replicas
-   - **Node Size**: VM/instance type (not applicable for OpenShift)
+```bash
+oc create serviceaccount github-deployer -n nodejs-app
+oc create token github-deployer -n nodejs-app --duration=24h |
+  gh secret set OPENSHIFT_TOKEN --env app-openshift-development
+gh variable set OPENSHIFT_SERVER --env app-openshift-development --body https://api.example.com:6443
+```
 
-### Example Usage
+Never use a personal or cluster-admin token.
 
-#### Create a development cluster on all platforms:
-- Operation: `create`
-- Cloud Platform: `all`
-- Cluster Name: `dev-cluster`
-- Region: `us-east-1`
-- Node Count: `2`
-- Node Size: `Standard_DS2_v2`
+## 6. Deploy the app
 
-#### Create an OpenShift project:
-- Operation: `create`
-- Cloud Platform: `openshift`
-- Cluster Name: `openshift-project`
-- Node Count: `3`
+Run **Node.js App Multi-Cloud Deployment**. It builds, scans, signs and pushes the
+image, then verifies the signature and deploys it by digest.
 
-#### Update production cluster on EKS only:
-- Operation: `update`
-- Cloud Platform: `eks`
-- Cluster Name: `prod-cluster`
-- Node Count: `5`
+## If you used the earlier version
 
-#### Delete staging cluster on GKE:
-- Operation: `delete`
-- Cloud Platform: `gke`
-- Cluster Name: `staging-cluster`
-
-## Configuration Files
-
-The `config/cluster-configs.yml` file contains predefined configurations for different environments (development, staging, production) across all platforms.
-
-## Monitoring and Verification
-
-After cluster creation/update, the workflow will:
-1. Get cluster credentials
-2. Verify cluster health
-3. Display node information
-4. Show cluster information
-
-## Troubleshooting
-
-### Common Issues
-
-1. **Authentication Errors**: Verify your cloud credentials are correct and have sufficient permissions
-2. **Resource Quotas**: Check if you have sufficient quota in your cloud accounts
-3. **Region Availability**: Ensure the selected region supports the requested VM types
-4. **Network Issues**: Verify network connectivity and firewall rules
-5. **OpenShift Access**: Ensure OpenShift server URL and token are correct
-
-### Logs and Debugging
-
-- Check the workflow logs in GitHub Actions
-- Review the summary step for operation results
-- Verify cluster status using cloud console or CLI tools
-
-## Security Best Practices
-
-1. **Use Service Principals/Service Accounts**: Never use personal credentials
-2. **Principle of Least Privilege**: Grant only necessary permissions
-3. **Rotate Credentials**: Regularly rotate access keys and service account keys
-4. **Enable Audit Logging**: Monitor cluster access and changes
-5. **Network Security**: Use private subnets and security groups where possible
-
-## Cost Optimization
-
-1. **Right-size Clusters**: Use appropriate node types and counts
-2. **Auto-scaling**: Enable auto-scaling to optimize resource usage
-3. **Spot Instances**: Consider using spot instances for non-critical workloads
-4. **Resource Monitoring**: Monitor resource usage and costs regularly
-
-## Next Steps
-
-After setting up the workflow:
-1. Test with a small development cluster
-2. Configure monitoring and logging
-3. Set up CI/CD pipelines for your applications
-4. Implement backup and disaster recovery strategies 
+Delete the old secrets and revoke the credentials behind them: `AZURE_CREDENTIALS`,
+`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `GCP_SA_KEY`, `TF_API_TOKEN`, and any
+long-lived `OPENSHIFT_TOKEN`.

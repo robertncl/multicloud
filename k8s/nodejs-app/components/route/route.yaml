@@ -1,0 +1,19 @@
+# The host is replaced by scripts/render-app.sh.
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: nodejs-app-route
+  labels:
+    app: nodejs-app
+  annotations:
+    haproxy.router.openshift.io/hsts_header: max-age=31536000;includeSubDomains
+spec:
+  host: nodejs-app.example.invalid
+  to:
+    kind: Service
+    name: nodejs-app-service
+  port:
+    targetPort: http
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect

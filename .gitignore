@@ -1,0 +1,22 @@
+node_modules/
+coverage/
+*.log
+.env
+.env.*
+!.env.example
+
+# Terraform: state and plans contain secrets
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfplan.enc
+*.auto.tfvars
+crash.log
+
+# Credentials and generated manifests
+kubeconfig*
+*.pem
+*.key
+gha-creds-*.json
+k8s/.rendered/

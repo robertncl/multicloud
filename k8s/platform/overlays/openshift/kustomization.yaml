@@ -1,0 +1,16 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ../../base
+- allow-ingress-controller.yaml
+patches:
+- target:
+    kind: Role
+    name: nodejs-app-deployer
+  patch: |-
+    - op: add
+      path: /rules/-
+      value:
+        apiGroups: [route.openshift.io]
+        resources: [routes, routes/custom-host]
+        verbs: [get, list, watch, create, update, patch]

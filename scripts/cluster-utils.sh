@@ -70,8 +70,8 @@ check_prerequisites() {
 
 # Get cluster credentials for AKS
 get_aks_credentials() {
-    local resource_group="${AZURE_RESOURCE_GROUP:-${CLUSTER_NAME}-aks-rg}"
-    local cluster_name="${CLUSTER_NAME}-aks"
+    local resource_group="${AZURE_RESOURCE_GROUP:-${CLUSTER_NAME}-${ENVIRONMENT}-aks-rg}"
+    local cluster_name="${CLUSTER_NAME}-${ENVIRONMENT}-aks"
     
     log_info "Getting AKS cluster credentials..."
     
@@ -85,7 +85,7 @@ get_aks_credentials() {
 
 # Get cluster credentials for EKS
 get_eks_credentials() {
-    local cluster_name="${CLUSTER_NAME}-eks"
+    local cluster_name="${CLUSTER_NAME}-${ENVIRONMENT}-eks"
     local region="${AWS_REGION:-us-east-1}"
     
     log_info "Getting EKS cluster credentials..."
@@ -100,8 +100,8 @@ get_eks_credentials() {
 
 # Get cluster credentials for GKE
 get_gke_credentials() {
-    local cluster_name="${CLUSTER_NAME}-gke"
-    local zone="${GCP_ZONE:-us-east1-a}"
+    local cluster_name="${CLUSTER_NAME}-${ENVIRONMENT}-gke"
+    local region="${GCP_REGION:-us-east1}"
     local project="${GCP_PROJECT_ID}"
     
     if [ -z "$project" ]; then
@@ -111,7 +111,7 @@ get_gke_credentials() {
     
     log_info "Getting GKE cluster credentials..."
     
-    if gcloud container clusters get-credentials "$cluster_name" --zone "$zone" --project "$project"; then
+    if gcloud container clusters get-credentials "$cluster_name" --region "$region" --project "$project"; then
         log_success "GKE credentials retrieved successfully"
     else
         log_error "Failed to get GKE credentials"
@@ -119,25 +119,8 @@ get_gke_credentials() {
     fi
 }
 
-# Get cluster credentials for ARO
-get_aro_credentials() {
-    local cluster_name="${CLUSTER_NAME}-aro"
-    local resource_group="${AZURE_RESOURCE_GROUP:-${CLUSTER_NAME}-aro-rg}"
-    
-    log_info "Getting ARO cluster information..."
-    
-    if az aro show --resource-group "$resource_group" --name "$cluster_name" --query '{apiServer:apiserverProfile.url,console:consoleProfile.url,username:clusterProfile.username,password:clusterProfile.password}' -o json 2>/dev/null; then
-        log_success "ARO cluster information retrieved successfully"
-        log_info "Note: ARO uses different authentication method. Use the API server URL and credentials above."
-    else
-        log_error "Failed to get ARO cluster information"
-        return 1
-    fi
-}
-
 # Get cluster credentials for OpenShift
 get_openshift_credentials() {
-    local cluster_name="${CLUSTER_NAME}-openshift"
     local openshift_server="${OPENSHIFT_SERVER}"
     local openshift_token="${OPENSHIFT_TOKEN}"
     
@@ -183,7 +166,8 @@ verify_cluster() {
     kubectl get pods -n kube-system
     
     # Check for any failed pods
-    local failed_pods=$(kubectl get pods --all-namespaces --field-selector=status.phase=Failed -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || true)
+    local failed_pods
+    failed_pods=$(kubectl get pods --all-namespaces --field-selector=status.phase=Failed -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || true)
     
     if [ -n "$failed_pods" ]; then
         log_warning "Found failed pods: $failed_pods"
@@ -202,8 +186,8 @@ get_all_cluster_status() {
     
     # AKS
     if command -v az &> /dev/null; then
-        local resource_group="${AZURE_RESOURCE_GROUP:-${CLUSTER_NAME}-aks-rg}"
-        local aks_cluster="${CLUSTER_NAME}-aks"
+        local resource_group="${AZURE_RESOURCE_GROUP:-${CLUSTER_NAME}-${ENVIRONMENT}-aks-rg}"
+        local aks_cluster="${CLUSTER_NAME}-${ENVIRONMENT}-aks"
         
         log_info "Checking AKS cluster status..."
         if az aks show --resource-group "$resource_group" --name "$aks_cluster" --query "{name:name,powerState:powerState.code,nodeCount:agentPoolProfiles[0].count}" -o table 2>/dev/null; then
@@ -215,7 +199,7 @@ get_all_cluster_status() {
     
     # EKS
     if command -v aws &> /dev/null; then
-        local eks_cluster="${CLUSTER_NAME}-eks"
+        local eks_cluster="${CLUSTER_NAME}-${ENVIRONMENT}-eks"
         local region="${AWS_REGION:-us-east-1}"
         
         log_info "Checking EKS cluster status..."
@@ -228,32 +212,19 @@ get_all_cluster_status() {
     
     # GKE
     if command -v gcloud &> /dev/null; then
-        local gke_cluster="${CLUSTER_NAME}-gke"
-        local zone="${GCP_ZONE:-us-east1-a}"
+        local gke_cluster="${CLUSTER_NAME}-${ENVIRONMENT}-gke"
+        local region="${GCP_REGION:-us-east1}"
         local project="${GCP_PROJECT_ID}"
         
         if [ -n "$project" ]; then
             log_info "Checking GKE cluster status..."
-            if gcloud container clusters describe "$gke_cluster" --zone "$zone" --project "$project" --format="table(name,status,currentMasterVersion)" 2>/dev/null; then
+            if gcloud container clusters describe "$gke_cluster" --region "$region" --project "$project" --format="table(name,status,currentMasterVersion)" 2>/dev/null; then
                 log_success "GKE cluster is accessible"
             else
                 log_warning "GKE cluster not found or not accessible"
             fi
         else
             log_warning "GCP_PROJECT_ID not set, skipping GKE check"
-        fi
-    fi
-    
-    # ARO
-    if command -v az &> /dev/null; then
-        local resource_group="${AZURE_RESOURCE_GROUP:-${CLUSTER_NAME}-aro-rg}"
-        local aro_cluster="${CLUSTER_NAME}-aro"
-        
-        log_info "Checking ARO cluster status..."
-        if az aro show --resource-group "$resource_group" --name "$aro_cluster" --query "{name:name,state:provisioningState,version:clusterProfile.version}" -o table 2>/dev/null; then
-            log_success "ARO cluster is accessible"
-        else
-            log_warning "ARO cluster not found or not accessible"
         fi
     fi
     
@@ -264,7 +235,7 @@ get_all_cluster_status() {
         
         if [ -n "$openshift_server" ] && [ -n "$openshift_token" ]; then
             log_info "Checking OpenShift cluster status..."
-            if oc login --token="$openshift_token" --server="$openshift_server" --insecure-skip-tls-verify=true 2>/dev/null; then
+            if oc login --token="$openshift_token" --server="$openshift_server" 2>/dev/null; then
                 log_success "OpenShift cluster is accessible"
                 oc cluster-info
                 oc get projects
@@ -275,70 +246,6 @@ get_all_cluster_status() {
             log_warning "OPENSHIFT_SERVER or OPENSHIFT_TOKEN not set, skipping OpenShift check"
         fi
     fi
-}
-
-# Scale cluster nodes
-scale_cluster() {
-    local platform="$1"
-    local node_count="$2"
-    
-    log_info "Scaling $platform cluster to $node_count nodes..."
-    
-    case $platform in
-        "aks")
-            local resource_group="${AZURE_RESOURCE_GROUP:-${CLUSTER_NAME}-aks-rg}"
-            local cluster_name="${CLUSTER_NAME}-aks"
-            
-            if az aks scale --resource-group "$resource_group" --name "$cluster_name" --node-count "$node_count"; then
-                log_success "AKS cluster scaled successfully"
-            else
-                log_error "Failed to scale AKS cluster"
-                return 1
-            fi
-            ;;
-        "eks")
-            local cluster_name="${CLUSTER_NAME}-eks"
-            local region="${AWS_REGION:-us-east-1}"
-            
-            if eksctl scale nodegroup --cluster="$cluster_name" --region="$region" --name=standard-workers --nodes="$node_count"; then
-                log_success "EKS cluster scaled successfully"
-            else
-                log_error "Failed to scale EKS cluster"
-                return 1
-            fi
-            ;;
-        "gke")
-            local cluster_name="${CLUSTER_NAME}-gke"
-            local zone="${GCP_ZONE:-us-east1-a}"
-            local project="${GCP_PROJECT_ID}"
-            
-            if [ -z "$project" ]; then
-                log_error "GCP_PROJECT_ID environment variable is required"
-                return 1
-            fi
-            
-            if gcloud container clusters resize "$cluster_name" --zone "$zone" --project "$project" --num-nodes "$node_count" --quiet; then
-                log_success "GKE cluster scaled successfully"
-            else
-                log_error "Failed to scale GKE cluster"
-                return 1
-            fi
-            ;;
-        "openshift")
-            local project_name="${OPENSHIFT_PROJECT:-${CLUSTER_NAME}-openshift}"
-            
-            if oc scale deployment multicloud-deployment --replicas="$node_count" -n "$project_name" 2>/dev/null; then
-                log_success "OpenShift deployment scaled successfully"
-            else
-                log_error "Failed to scale OpenShift deployment"
-                return 1
-            fi
-            ;;
-        *)
-            log_error "Unsupported platform: $platform"
-            return 1
-            ;;
-    esac
 }
 
 # Show usage information
@@ -353,7 +260,6 @@ Commands:
     get-credentials [PLATFORM]  Get cluster credentials for specified platform (aks|eks|gke|openshift|all)
     verify-cluster [PLATFORM]   Verify cluster health for specified platform
     get-status              Get status of all clusters
-    scale [PLATFORM] [COUNT]    Scale cluster to specified node count
 
 Options:
     -h, --help              Show this help message
@@ -364,7 +270,7 @@ Environment Variables:
     AZURE_RESOURCE_GROUP   Azure resource group name
     AWS_REGION            AWS region
     GCP_PROJECT_ID        Google Cloud project ID
-    GCP_ZONE              Google Cloud zone
+    GCP_REGION            Google Cloud region
     OPENSHIFT_SERVER      OpenShift cluster server URL
     OPENSHIFT_TOKEN       OpenShift authentication token
     OPENSHIFT_PROJECT     OpenShift project name
@@ -373,8 +279,6 @@ Examples:
     $0 check-prerequisites
     $0 get-credentials all
     $0 verify-cluster aks
-    $0 scale eks 5
-    $0 scale openshift 3
     $0 get-status
 
 EOF
@@ -416,15 +320,15 @@ main() {
             case "${2:-}" in
                 "aks")
                     get_aks_credentials
-                    verify_cluster "AKS" "${CLUSTER_NAME}-aks"
+                    verify_cluster "AKS" "${CLUSTER_NAME}-${ENVIRONMENT}-aks"
                     ;;
                 "eks")
                     get_eks_credentials
-                    verify_cluster "EKS" "${CLUSTER_NAME}-eks"
+                    verify_cluster "EKS" "${CLUSTER_NAME}-${ENVIRONMENT}-eks"
                     ;;
                 "gke")
                     get_gke_credentials
-                    verify_cluster "GKE" "${CLUSTER_NAME}-gke"
+                    verify_cluster "GKE" "${CLUSTER_NAME}-${ENVIRONMENT}-gke"
                     ;;
                 "openshift")
                     get_openshift_credentials
@@ -440,13 +344,6 @@ main() {
             ;;
         "get-status")
             get_all_cluster_status
-            ;;
-        "scale")
-            if [ -z "${2:-}" ] || [ -z "${3:-}" ]; then
-                log_error "Please specify platform and node count"
-                exit 1
-            fi
-            scale_cluster "$2" "$3"
             ;;
         "-h"|"--help"|"")
             show_usage
@@ -477,4 +374,4 @@ while [[ $# -gt 0 ]]; do
 done
 
 # Run main function with remaining arguments
-main "$@" 
+main "$@"

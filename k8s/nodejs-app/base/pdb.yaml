@@ -1,0 +1,11 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: nodejs-app
+  labels:
+    app: nodejs-app
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: nodejs-app

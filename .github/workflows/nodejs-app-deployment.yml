@@ -1,5 +1,8 @@
 name: Node.js App Multi-Cloud Deployment
 
+# Build once, scan, sign, then deploy that exact digest. Each deployment runs
+# in its own app-<platform>-<environment> environment with its own identity.
+
 on:
   workflow_dispatch:
     inputs:
@@ -7,397 +10,213 @@ on:
         description: 'Cloud platform to deploy to'
         required: true
         type: choice
-        options:
-          - aks
-          - eks
-          - gke
-          - openshift
-          - all
-      cluster_name:
-        description: 'Name of the cluster'
-        required: false
-        type: string
-        default: 'multicloud-cluster'
-      app_version:
-        description: 'Application version to deploy'
-        required: false
-        type: string
-        default: 'v1.0.0'
+        options: [aks, eks, gke, openshift, all]
       environment:
         description: 'Deployment environment'
-        required: false
+        required: true
         type: choice
-        options:
-          - development
-          - staging
-          - production
+        options: [development, staging, production]
         default: 'development'
-      region:
-        description: 'Region for the cluster'
-        required: false
+      app_version:
+        description: 'Version label reported by the app'
+        required: true
         type: string
-        default: 'us-east-1'
-      replicas:
-        description: 'Number of replicas to deploy'
-        required: false
-        type: string
-        default: '3'
+        default: 'v1.0.0'
       enable_ingress:
-        description: 'Enable ingress for external access'
+        description: 'Expose the app over HTTPS'
         required: false
         type: boolean
         default: true
-      enable_hpa:
-        description: 'Enable horizontal pod autoscaling'
-        required: false
-        type: boolean
-        default: true
+
+permissions: {}
+
+concurrency:
+  group: app-${{ inputs.environment }}
+  cancel-in-progress: false
 
 env:
-  REGISTRY: ghcr.io
-  IMAGE_NAME: multicloud-nodejs-app
+  IMAGE: ghcr.io/${{ github.repository }}/multicloud-nodejs-app
+  SIGNER: ${{ github.server_url }}/${{ github.repository }}/.github/workflows/nodejs-app-deployment.yml@${{ github.ref }}
 
 jobs:
-  build-and-push:
+  build:
+    if: github.ref_name == github.event.repository.default_branch
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+      id-token: write # keyless signing
     outputs:
-      image-tag: ${{ steps.meta.outputs.tags }}
+      digest: ${{ steps.push.outputs.digest }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install tools
+        run: ./scripts/ci/install-tool.sh trivy cosign
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
+      - name: Build image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ./apps/nodejs-app
+          load: true
+          tags: scan:local
+
+      - name: Scan image
+        run: trivy image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed scan:local
+
       - name: Log in to Container Registry
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
-          registry: ${{ env.REGISTRY }}
+          registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract metadata
-        id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: ${{ env.REGISTRY }}/${{ github.repository }}/${{ env.IMAGE_NAME }}
-          tags: |
-            type=ref,event=branch
-            type=ref,event=pr
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=${{ github.event.inputs.app_version }},enable={{is_default}}
-
-      - name: Build and push Docker image
+      # Reuses the layers built and scanned above.
+      - name: Push image
+        id: push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ./apps/nodejs-app
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          provenance: mode=max
+          sbom: true
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
 
-  aks-deploy:
-    needs: build-and-push
-    if: ${{ github.event.inputs.cloud_platform == 'aks' || github.event.inputs.cloud_platform == 'all' }}
-    runs-on: ubuntu-latest
+      - name: Sign image
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: cosign sign --yes "$IMAGE@$DIGEST"
+
+  deploy:
+    needs: build
+    # Private clusters need a runner inside the network: set DEPLOY_RUNNER.
+    runs-on: ${{ vars.DEPLOY_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(inputs.cloud_platform == 'all' && '["aks","eks","gke","openshift"]' || format('["{0}"]', inputs.cloud_platform)) }}
+    environment: app-${{ matrix.platform }}-${{ inputs.environment }}
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      ENVIRONMENT: ${{ inputs.environment }}
+      APP_VERSION: ${{ inputs.app_version }}
+      DIGEST: ${{ needs.build.outputs.digest }}
+      CLUSTER: ${{ vars.CLUSTER_NAME || 'multicloud-cluster' }}-${{ inputs.environment }}-${{ matrix.platform }}
+      NAMESPACE: ${{ vars.APP_NAMESPACE || 'nodejs-app' }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Isolate kubeconfig
+        run: echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_ENV"
+
+      - name: Install tools
+        run: ./scripts/ci/install-tool.sh cosign ${{ matrix.platform == 'aks' && 'kubelogin' || '' }} ${{ matrix.platform == 'openshift' && 'oc' || '' }}
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify image signature
+        run: |
+          cosign verify "$IMAGE@$DIGEST" \
+            --certificate-identity "$SIGNER" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+
+      - name: Render manifests
+        env:
+          ENABLE_INGRESS: ${{ inputs.enable_ingress }}
+          CONFIGURED_HOST: ${{ vars.INGRESS_HOST }}
+        run: |
+          if [ "$ENABLE_INGRESS" = "true" ]; then
+            if [ -z "$CONFIGURED_HOST" ]; then
+              echo "::error::Set the INGRESS_HOST variable on this environment, or turn off enable_ingress"
+              exit 1
+            fi
+            export INGRESS_HOST="$CONFIGURED_HOST"
+          fi
+          IMAGE="$IMAGE@$DIGEST" ./scripts/render-app.sh > "$RUNNER_TEMP/app.yaml"
 
       - name: Azure Login
+        if: matrix.platform == 'aks'
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
-          creds: ${{ secrets.AZURE_CREDENTIALS }}
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Get AKS Credentials
-        run: |
-          az aks get-credentials \
-            --resource-group ${{ secrets.AZURE_RESOURCE_GROUP }} \
-            --name ${{ github.event.inputs.cluster_name || 'multicloud-cluster' }} \
-            --overwrite-existing
-
-      - name: Create namespace
-        run: |
-          kubectl create namespace nodejs-app --dry-run=client -o yaml | kubectl apply -f -
-
-      - name: Deploy Node.js App to AKS
+      - name: Get AKS credentials
+        if: matrix.platform == 'aks'
         env:
-          REGISTRY: ${{ env.REGISTRY }}
-          IMAGE_TAG: ${{ needs.build-and-push.outputs.image-tag }}
-          CLOUD_PLATFORM: "aks"
-          CLUSTER_REGION: ${{ github.event.inputs.region || 'us-east-1' }}
-          CLUSTER_NAME: ${{ github.event.inputs.cluster_name || 'multicloud-cluster' }}
-          REPLICAS: ${{ github.event.inputs.replicas || '3' }}
-          INGRESS_HOST: "nodejs-app.${{ github.event.inputs.cluster_name || 'multicloud-cluster' }}.aks.local"
+          RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
         run: |
-          # Update deployment with environment variables
-          sed -i "s|\${REGISTRY}|$REGISTRY|g" k8s/nodejs-app/deployment.yaml
-          sed -i "s|\${IMAGE_TAG}|$IMAGE_TAG|g" k8s/nodejs-app/deployment.yaml
-          sed -i "s|\${CLOUD_PLATFORM}|$CLOUD_PLATFORM|g" k8s/nodejs-app/deployment.yaml
-          sed -i "s|\${CLUSTER_REGION}|$CLUSTER_REGION|g" k8s/nodejs-app/deployment.yaml
-          sed -i "s|\${CLUSTER_NAME}|$CLUSTER_NAME|g" k8s/nodejs-app/deployment.yaml
-          sed -i "s|replicas: 3|replicas: $REPLICAS|g" k8s/nodejs-app/deployment.yaml
-          
-          # Apply Kubernetes manifests
-          kubectl apply -f k8s/nodejs-app/deployment.yaml -n nodejs-app
-          kubectl apply -f k8s/nodejs-app/service.yaml -n nodejs-app
-          
-          # Apply ingress if enabled
-          if [ "${{ github.event.inputs.enable_ingress }}" = "true" ]; then
-            sed -i "s|\${INGRESS_HOST}|$INGRESS_HOST|g" k8s/nodejs-app/ingress.yaml
-            kubectl apply -f k8s/nodejs-app/ingress.yaml -n nodejs-app
-          fi
-          
-          # Apply HPA if enabled
-          if [ "${{ github.event.inputs.enable_hpa }}" = "true" ]; then
-            kubectl apply -f k8s/nodejs-app/hpa.yaml -n nodejs-app
-          fi
-
-      - name: Verify AKS Deployment
-        run: |
-          kubectl get pods -n nodejs-app
-          kubectl get services -n nodejs-app
-          kubectl get ingress -n nodejs-app || echo "Ingress not enabled"
-          kubectl get hpa -n nodejs-app || echo "HPA not enabled"
-
-  eks-deploy:
-    needs: build-and-push
-    if: ${{ github.event.inputs.cloud_platform == 'eks' || github.event.inputs.cloud_platform == 'all' }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+          az aks get-credentials --resource-group "$RESOURCE_GROUP" --name "$CLUSTER" --file "$KUBECONFIG"
+          kubelogin convert-kubeconfig -l azurecli
 
       - name: Configure AWS credentials
+        if: matrix.platform == 'eks'
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: ${{ github.event.inputs.region || 'us-east-1' }}
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
 
-      - name: Update kubeconfig
-        run: |
-          aws eks update-kubeconfig --name ${{ github.event.inputs.cluster_name || 'multicloud-cluster' }}-eks --region ${{ github.event.inputs.region || 'us-east-1' }}
-
-      - name: Create namespace
-        run: |
-          kubectl create namespace nodejs-app --dry-run=client -o yaml | kubectl apply -f -
-
-      - name: Deploy Node.js App to EKS
-        env:
-          REGISTRY: ${{ env.REGISTRY }}
-          IMAGE_TAG: ${{ needs.build-and-push.outputs.image-tag }}
-          CLOUD_PLATFORM: "eks"
-          CLUSTER_REGION: ${{ github.event.inputs.region || 'us-east-1' }}
-          CLUSTER_NAME: ${{ github.event.inputs.cluster_name || 'multicloud-cluster' }}-eks
-          REPLICAS: ${{ github.event.inputs.replicas || '3' }}
-          INGRESS_HOST: "nodejs-app.${{ github.event.inputs.cluster_name || 'multicloud-cluster' }}.eks.local"
-        run: |
-          # Update deployment with environment variables
-          sed -i "s|\${REGISTRY}|$REGISTRY|g" k8s/nodejs-app/deployment.yaml
-          sed -i "s|\${IMAGE_TAG}|$IMAGE_TAG|g" k8s/nodejs-app/deployment.yaml
-          sed -i "s|\${CLOUD_PLATFORM}|$CLOUD_PLATFORM|g" k8s/nodejs-app/deployment.yaml
-          sed -i "s|\${CLUSTER_REGION}|$CLUSTER_REGION|g" k8s/nodejs-app/deployment.yaml
-          sed -i "s|\${CLUSTER_NAME}|$CLUSTER_NAME|g" k8s/nodejs-app/deployment.yaml
-          sed -i "s|replicas: 3|replicas: $REPLICAS|g" k8s/nodejs-app/deployment.yaml
-          
-          # Apply Kubernetes manifests
-          kubectl apply -f k8s/nodejs-app/deployment.yaml -n nodejs-app
-          kubectl apply -f k8s/nodejs-app/service.yaml -n nodejs-app
-          
-          # Apply ingress if enabled
-          if [ "${{ github.event.inputs.enable_ingress }}" = "true" ]; then
-            sed -i "s|\${INGRESS_HOST}|$INGRESS_HOST|g" k8s/nodejs-app/ingress.yaml
-            kubectl apply -f k8s/nodejs-app/ingress.yaml -n nodejs-app
-          fi
-          
-          # Apply HPA if enabled
-          if [ "${{ github.event.inputs.enable_hpa }}" = "true" ]; then
-            kubectl apply -f k8s/nodejs-app/hpa.yaml -n nodejs-app
-          fi
-
-      - name: Verify EKS Deployment
-        run: |
-          kubectl get pods -n nodejs-app
-          kubectl get services -n nodejs-app
-          kubectl get ingress -n nodejs-app || echo "Ingress not enabled"
-          kubectl get hpa -n nodejs-app || echo "HPA not enabled"
-
-  gke-deploy:
-    needs: build-and-push
-    if: ${{ github.event.inputs.cloud_platform == 'gke' || github.event.inputs.cloud_platform == 'all' }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Get EKS credentials
+        if: matrix.platform == 'eks'
+        run: aws eks update-kubeconfig --name "$CLUSTER"
 
       - name: Google Auth
+        if: matrix.platform == 'gke'
         uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
-          credentials_json: ${{ secrets.GCP_SA_KEY }}
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
 
       - name: Set up Cloud SDK
+        if: matrix.platform == 'gke'
         uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+        with:
+          install_components: gke-gcloud-auth-plugin
 
-      - name: Get GKE Credentials
-        run: |
-          gcloud container clusters get-credentials ${{ github.event.inputs.cluster_name || 'multicloud-cluster' }}-gke \
-            --zone ${{ github.event.inputs.region || 'us-east1' }}-a
-
-      - name: Create namespace
-        run: |
-          kubectl create namespace nodejs-app --dry-run=client -o yaml | kubectl apply -f -
-
-      - name: Deploy Node.js App to GKE
+      - name: Get GKE credentials
+        if: matrix.platform == 'gke'
         env:
-          REGISTRY: ${{ env.REGISTRY }}
-          IMAGE_TAG: ${{ needs.build-and-push.outputs.image-tag }}
-          CLOUD_PLATFORM: "gke"
-          CLUSTER_REGION: ${{ github.event.inputs.region || 'us-east1' }}
-          CLUSTER_NAME: ${{ github.event.inputs.cluster_name || 'multicloud-cluster' }}-gke
-          REPLICAS: ${{ github.event.inputs.replicas || '3' }}
-          INGRESS_HOST: "nodejs-app.${{ github.event.inputs.cluster_name || 'multicloud-cluster' }}.gke.local"
-        run: |
-          # Update deployment with environment variables
-          sed -i "s|\${REGISTRY}|$REGISTRY|g" k8s/nodejs-app/deployment.yaml
-          sed -i "s|\${IMAGE_TAG}|$IMAGE_TAG|g" k8s/nodejs-app/deployment.yaml
-          sed -i "s|\${CLOUD_PLATFORM}|$CLOUD_PLATFORM|g" k8s/nodejs-app/deployment.yaml
-          sed -i "s|\${CLUSTER_REGION}|$CLUSTER_REGION|g" k8s/nodejs-app/deployment.yaml
-          sed -i "s|\${CLUSTER_NAME}|$CLUSTER_NAME|g" k8s/nodejs-app/deployment.yaml
-          sed -i "s|replicas: 3|replicas: $REPLICAS|g" k8s/nodejs-app/deployment.yaml
-          
-          # Apply Kubernetes manifests
-          kubectl apply -f k8s/nodejs-app/deployment.yaml -n nodejs-app
-          kubectl apply -f k8s/nodejs-app/service.yaml -n nodejs-app
-          
-          # Apply ingress if enabled
-          if [ "${{ github.event.inputs.enable_ingress }}" = "true" ]; then
-            sed -i "s|\${INGRESS_HOST}|$INGRESS_HOST|g" k8s/nodejs-app/ingress.yaml
-            kubectl apply -f k8s/nodejs-app/ingress.yaml -n nodejs-app
-          fi
-          
-          # Apply HPA if enabled
-          if [ "${{ github.event.inputs.enable_hpa }}" = "true" ]; then
-            kubectl apply -f k8s/nodejs-app/hpa.yaml -n nodejs-app
-          fi
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          GCP_REGION: ${{ vars.GCP_REGION }}
+        run: gcloud container clusters get-credentials "$CLUSTER" --region "$GCP_REGION" --project "$GCP_PROJECT_ID"
 
-      - name: Verify GKE Deployment
-        run: |
-          kubectl get pods -n nodejs-app
-          kubectl get services -n nodejs-app
-          kubectl get ingress -n nodejs-app || echo "Ingress not enabled"
-          kubectl get hpa -n nodejs-app || echo "HPA not enabled"
-
-  openshift-deploy:
-    needs: build-and-push
-    if: ${{ github.event.inputs.cloud_platform == 'openshift' || github.event.inputs.cloud_platform == 'all' }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Setup OpenShift CLI
-        run: |
-          curl -L https://mirror.openshift.com/pub/openshift-v4/clients/oc/latest/linux/oc.tar.gz | tar xz
-          sudo mv oc /usr/local/bin/
-          oc version
-
-      - name: Configure OpenShift Access
+      # A short-lived token for a namespace-scoped service account; see docs/SETUP.md.
+      - name: Log in to OpenShift
+        if: matrix.platform == 'openshift'
         env:
-          OPENSHIFT_SERVER: ${{ secrets.OPENSHIFT_SERVER }}
+          OPENSHIFT_SERVER: ${{ vars.OPENSHIFT_SERVER }}
           OPENSHIFT_TOKEN: ${{ secrets.OPENSHIFT_TOKEN }}
-        run: |
-          oc login --token=$OPENSHIFT_TOKEN --server=$OPENSHIFT_SERVER
+        run: oc login --token="$OPENSHIFT_TOKEN" --server="$OPENSHIFT_SERVER" > /dev/null
 
-      - name: Create OpenShift Project
-        env:
-          PROJECT_NAME: "nodejs-app-${{ github.event.inputs.environment || 'development' }}"
+      - name: Deploy
         run: |
-          oc new-project $PROJECT_NAME --display-name="Node.js App - ${{ github.event.inputs.environment || 'development' }}" --description="Node.js application deployment" || oc project $PROJECT_NAME
+          kubectl apply -f "$RUNNER_TEMP/app.yaml"
+          kubectl rollout status deployment/nodejs-app -n "$NAMESPACE" --timeout=5m
 
-      - name: Deploy Node.js App to OpenShift
-        env:
-          REGISTRY: ${{ env.REGISTRY }}
-          IMAGE_TAG: ${{ needs.build-and-push.outputs.image-tag }}
-          CLOUD_PLATFORM: "openshift"
-          CLUSTER_REGION: ${{ github.event.inputs.region || 'us-east-1' }}
-          CLUSTER_NAME: ${{ github.event.inputs.cluster_name || 'multicloud-cluster' }}
-          REPLICAS: ${{ github.event.inputs.replicas || '3' }}
-          PROJECT_NAME: "nodejs-app-${{ github.event.inputs.environment || 'development' }}"
-        run: |
-          # Update deployment with environment variables
-          sed -i "s|\${REGISTRY}|$REGISTRY|g" k8s/nodejs-app/deployment.yaml
-          sed -i "s|\${IMAGE_TAG}|$IMAGE_TAG|g" k8s/nodejs-app/deployment.yaml
-          sed -i "s|\${CLOUD_PLATFORM}|$CLOUD_PLATFORM|g" k8s/nodejs-app/deployment.yaml
-          sed -i "s|\${CLUSTER_REGION}|$CLUSTER_REGION|g" k8s/nodejs-app/deployment.yaml
-          sed -i "s|\${CLUSTER_NAME}|$CLUSTER_NAME|g" k8s/nodejs-app/deployment.yaml
-          sed -i "s|replicas: 3|replicas: $REPLICAS|g" k8s/nodejs-app/deployment.yaml
-          
-          # Apply Kubernetes manifests
-          oc apply -f k8s/nodejs-app/deployment.yaml -n $PROJECT_NAME
-          oc apply -f k8s/nodejs-app/service.yaml -n $PROJECT_NAME
-          
-          # Create OpenShift Route instead of Ingress
-          if [ "${{ github.event.inputs.enable_ingress }}" = "true" ]; then
-            oc expose service nodejs-app-service -n $PROJECT_NAME --name=nodejs-app-route
-          fi
-          
-          # Apply HPA if enabled
-          if [ "${{ github.event.inputs.enable_hpa }}" = "true" ]; then
-            oc apply -f k8s/nodejs-app/hpa.yaml -n $PROJECT_NAME
-          fi
-
-      - name: Verify OpenShift Deployment
-        env:
-          PROJECT_NAME: "nodejs-app-${{ github.event.inputs.environment || 'development' }}"
-        run: |
-          oc get pods -n $PROJECT_NAME
-          oc get services -n $PROJECT_NAME
-          oc get routes -n $PROJECT_NAME || echo "Route not enabled"
-          oc get hpa -n $PROJECT_NAME || echo "HPA not enabled"
-
-  health-check:
-    needs: [aks-deploy, eks-deploy, gke-deploy, openshift-deploy]
-    runs-on: ubuntu-latest
-    if: always()
-    steps:
-      - name: Health Check Summary
-        run: |
-          echo "## Node.js App Deployment Health Check" >> $GITHUB_STEP_SUMMARY
-          echo "**Application Version:** ${{ github.event.inputs.app_version || 'v1.0.0' }}" >> $GITHUB_STEP_SUMMARY
-          echo "**Environment:** ${{ github.event.inputs.environment || 'development' }}" >> $GITHUB_STEP_SUMMARY
-          echo "**Replicas:** ${{ github.event.inputs.replicas || '3' }}" >> $GITHUB_STEP_SUMMARY
-          echo "**Ingress Enabled:** ${{ github.event.inputs.enable_ingress }}" >> $GITHUB_STEP_SUMMARY
-          echo "**HPA Enabled:** ${{ github.event.inputs.enable_hpa }}" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "### Deployment Results:" >> $GITHUB_STEP_SUMMARY
-          echo "- AKS Deployment: ${{ needs.aks-deploy.result || 'skipped' }}" >> $GITHUB_STEP_SUMMARY
-          echo "- EKS Deployment: ${{ needs.eks-deploy.result || 'skipped' }}" >> $GITHUB_STEP_SUMMARY
-          echo "- GKE Deployment: ${{ needs.gke-deploy.result || 'skipped' }}" >> $GITHUB_STEP_SUMMARY
-          echo "- OpenShift Deployment: ${{ needs.openshift-deploy.result || 'skipped' }}" >> $GITHUB_STEP_SUMMARY
-
-  summary:
-    needs: [build-and-push, aks-deploy, eks-deploy, gke-deploy, openshift-deploy, health-check]
-    runs-on: ubuntu-latest
-    if: always()
-    steps:
-      - name: Node.js App Deployment Summary
-        run: |
-          echo "## Node.js App Multi-Cloud Deployment Summary" >> $GITHUB_STEP_SUMMARY
-          echo "**Target Platforms:** ${{ github.event.inputs.cloud_platform }}" >> $GITHUB_STEP_SUMMARY
-          echo "**Application Version:** ${{ github.event.inputs.app_version || 'v1.0.0' }}" >> $GITHUB_STEP_SUMMARY
-          echo "**Environment:** ${{ github.event.inputs.environment || 'development' }}" >> $GITHUB_STEP_SUMMARY
-          echo "**Cluster Name:** ${{ github.event.inputs.cluster_name || 'multicloud-cluster' }}" >> $GITHUB_STEP_SUMMARY
-          echo "**Region:** ${{ github.event.inputs.region || 'us-east-1' }}" >> $GITHUB_STEP_SUMMARY
-          echo "**Replicas:** ${{ github.event.inputs.replicas || '3' }}" >> $GITHUB_STEP_SUMMARY
-          echo "**Image Tag:** ${{ needs.build-and-push.outputs.image-tag }}" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "### Job Results:" >> $GITHUB_STEP_SUMMARY
-          echo "- Build and Push: ${{ needs.build-and-push.result }}" >> $GITHUB_STEP_SUMMARY
-          echo "- AKS Deployment: ${{ needs.aks-deploy.result || 'skipped' }}" >> $GITHUB_STEP_SUMMARY
-          echo "- EKS Deployment: ${{ needs.eks-deploy.result || 'skipped' }}" >> $GITHUB_STEP_SUMMARY
-          echo "- GKE Deployment: ${{ needs.gke-deploy.result || 'skipped' }}" >> $GITHUB_STEP_SUMMARY
-          echo "- OpenShift Deployment: ${{ needs.openshift-deploy.result || 'skipped' }}" >> $GITHUB_STEP_SUMMARY
-          echo "- Health Check: ${{ needs.health-check.result }}" >> $GITHUB_STEP_SUMMARY 
+      - name: Remove credentials
+        if: always()
+        run: rm -f "$KUBECONFIG" "$RUNNER_TEMP/app.yaml"

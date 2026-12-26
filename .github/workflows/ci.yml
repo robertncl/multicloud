@@ -1,0 +1,129 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  schedule:
+    - cron: '17 5 * * 1' # new advisories appear without code changes
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  app:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: Test and audit
+        working-directory: apps/nodejs-app
+        run: |
+          npm ci --ignore-scripts
+          npm test
+          npm audit --audit-level=high
+
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./scripts/ci/install-tool.sh trivy
+      - run: docker build -t scan:local apps/nodejs-app
+      - run: trivy image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed scan:local
+      - name: Run as Kubernetes would
+        run: |
+          docker run -d --name app --read-only --cap-drop ALL --security-opt no-new-privileges -p 127.0.0.1:3000:3000 scan:local
+          curl --fail --silent --show-error --retry 10 --retry-connrefused --retry-all-errors --retry-delay 1 http://127.0.0.1:3000/health
+
+  terraform:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        root: [aks, eks, gke, bootstrap/aws, bootstrap/azure, bootstrap/gcp]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: "1.12.2"
+      - name: Format and validate
+        working-directory: terraform/${{ matrix.root }}
+        run: |
+          terraform fmt -check -diff
+          terraform init -backend=false -input=false -lockfile=readonly
+          terraform validate
+          for vars in env/*.tfvars; do
+            [ -e "$vars" ] || continue # bootstrap roots have none
+            terraform test -var-file="$vars"
+          done
+
+  config:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./scripts/ci/install-tool.sh trivy actionlint
+      - run: actionlint
+      - run: find scripts -name '*.sh' -exec shellcheck --severity=warning {} +
+      - name: Render every platform and environment
+        run: ./scripts/ci/render-all.sh "$RUNNER_TEMP/rendered"
+      - name: Scan rendered manifests
+        run: trivy config --exit-code 1 --severity MEDIUM,HIGH,CRITICAL --ignorefile .trivyignore.yaml "$RUNNER_TEMP/rendered"
+      - name: Scan infrastructure code, dependencies and secrets
+        run: trivy fs --scanners misconfig,vuln,secret --exit-code 1 --severity MEDIUM,HIGH,CRITICAL --ignorefile .trivyignore.yaml --skip-dirs k8s .
+
+  codeql:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [javascript-typescript, actions]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          queries: security-extended
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+
+  # The single check that branch protection requires.
+  ci-ok:
+    if: always()
+    needs: [app, image, terraform, config, codeql]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - env:
+          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}
+        run: test "$FAILED" = "false"

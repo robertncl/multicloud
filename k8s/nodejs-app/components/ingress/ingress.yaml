@@ -1,0 +1,29 @@
+# The host is replaced by scripts/render-app.sh. It must be a real DNS name:
+# Let's Encrypt cannot issue certificates for .local names.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: nodejs-app-ingress
+  labels:
+    app: nodejs-app
+  annotations:
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+spec:
+  ingressClassName: nginx
+  rules:
+  - host: nodejs-app.example.invalid
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: nodejs-app-service
+            port:
+              number: 80
+  tls:
+  - hosts:
+    - nodejs-app.example.invalid
+    secretName: nodejs-app-tls

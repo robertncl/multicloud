@@ -7,9 +7,10 @@ A sample Node.js application designed for deployment across multiple cloud provi
 - **Express.js Web Server**: Lightweight and fast web framework
 - **Health Check Endpoint**: `/health` for Kubernetes liveness/readiness probes
 - **Security Headers**: Using Helmet.js for security
-- **CORS Support**: Cross-origin resource sharing enabled
+- **CORS**: Denied unless origins are listed in `CORS_ORIGINS`
+- **Rate Limiting**: 100 requests per client per 15 minutes on each replica
 - **Request Logging**: Morgan middleware for HTTP request logging
-- **Environment Awareness**: Displays cloud platform and cluster information
+- **Environment Awareness**: Displays the cloud platform
 - **Docker Ready**: Containerized with multi-stage build
 - **Kubernetes Ready**: Complete K8s manifests included
 
@@ -17,13 +18,13 @@ A sample Node.js application designed for deployment across multiple cloud provi
 
 - `GET /` - Main application endpoint with platform information
 - `GET /health` - Health check endpoint for Kubernetes probes
-- `GET /api/info` - Detailed application and cluster information
+- `GET /api/info` - Application version and platform
 
 ## Local Development
 
 ### Prerequisites
 
-- Node.js 18+ 
+- Node.js 22+
 - npm or yarn
 
 ### Installation
@@ -63,70 +64,27 @@ npm run docker:run
 
 ### Deployment Components
 
-1. **Deployment** (`k8s/nodejs-app/deployment.yaml`)
-   - Configurable replicas
-   - Resource limits and requests
-   - Health checks (liveness/readiness probes)
-   - Security context
-   - Environment variables
-
-2. **Service** (`k8s/nodejs-app/service.yaml`)
-   - ClusterIP service
-   - Port mapping (80 -> 3000)
-
-3. **Ingress** (`k8s/nodejs-app/ingress.yaml`)
-   - External access configuration
-   - TLS support
-   - Host-based routing
-
-4. **Horizontal Pod Autoscaler** (`k8s/nodejs-app/hpa.yaml`)
-   - CPU and memory-based scaling
-   - Configurable min/max replicas
-   - Scaling policies
+Manifests are in `k8s/nodejs-app`, as a Kustomize base with an overlay per platform and
+a component per environment (replica limits and resources). `k8s/platform` holds the
+namespace guardrails a cluster admin applies first.
 
 ### Environment Variables
 
-The application uses the following environment variables:
-
-- `NODE_ENV`: Application environment (development/staging/production)
+- `NODE_ENV`: Application environment
 - `APP_VERSION`: Application version
 - `CLOUD_PLATFORM`: Cloud provider (aks/eks/gke/openshift)
-- `CLUSTER_REGION`: Cluster region
-- `CLUSTER_NAME`: Cluster name
+- `CORS_ORIGINS`: Comma-separated allowed origins (default: none)
+- `RATE_LIMIT_MAX`: Requests per client per 15 minutes (default: 100)
 
-### Deployment via GitHub Actions
+### Deployment
 
-Use the `Node.js App Multi-Cloud Deployment` workflow:
-
-1. Go to Actions tab in GitHub
-2. Select "Node.js App Multi-Cloud Deployment"
-3. Click "Run workflow"
-4. Configure parameters:
-   - **Cloud Platform**: Choose target platform(s)
-   - **Cluster Name**: Your cluster name
-   - **App Version**: Version to deploy
-   - **Environment**: Development/staging/production
-   - **Region**: Cluster region
-   - **Replicas**: Number of replicas
-   - **Enable Ingress**: Enable external access
-   - **Enable HPA**: Enable auto-scaling
-
-### Manual Deployment
+Use the `Node.js App Multi-Cloud Deployment` workflow; see the
+[setup guide](../../docs/SETUP.md). To inspect what it would apply:
 
 ```bash
-# Create namespace
-kubectl create namespace nodejs-app
-
-# Apply manifests
-kubectl apply -f k8s/nodejs-app/deployment.yaml -n nodejs-app
-kubectl apply -f k8s/nodejs-app/service.yaml -n nodejs-app
-kubectl apply -f k8s/nodejs-app/ingress.yaml -n nodejs-app
-kubectl apply -f k8s/nodejs-app/hpa.yaml -n nodejs-app
-
-# Verify deployment
-kubectl get pods -n nodejs-app
-kubectl get services -n nodejs-app
-kubectl get ingress -n nodejs-app
+PLATFORM=eks ENVIRONMENT=staging NAMESPACE=nodejs-app INGRESS_HOST=app.example.com \
+  IMAGE=ghcr.io/robertncl/multicloud/multicloud-nodejs-app@sha256:<digest> \
+  ./scripts/render-app.sh
 ```
 
 ## Monitoring and Health Checks
@@ -148,12 +106,12 @@ The `/health` endpoint returns:
 
 - **Liveness Probe**: Checks if the application is running
 - **Readiness Probe**: Checks if the application is ready to serve traffic
-- **Startup Probe**: Ensures the application has started successfully
 
 ## Security Features
 
-- **Non-root User**: Container runs as non-root user (UID 1001)
+- **Non-root User**: Container runs as non-root user (UID 10001; assigned by OpenShift there)
 - **Security Headers**: Helmet.js provides security headers
+- **Read-only Filesystem**: The container cannot modify itself
 - **Resource Limits**: CPU and memory limits configured
 - **Capability Dropping**: All Linux capabilities dropped
 - **Privilege Escalation**: Disabled
@@ -166,14 +124,7 @@ The HPA automatically scales the deployment based on:
 
 - **CPU Utilization**: Target 70%
 - **Memory Utilization**: Target 80%
-- **Min Replicas**: 2
-- **Max Replicas**: 10
-
-### Manual Scaling
-
-```bash
-kubectl scale deployment nodejs-app --replicas=5 -n nodejs-app
-```
+- **Replica Limits**: Set per environment in `k8s/nodejs-app/environments`
 
 ## Troubleshooting
 
@@ -205,22 +156,3 @@ kubectl port-forward svc/nodejs-app-service 8080:80 -n nodejs-app
 ```
 
 Then access the application at `http://localhost:8080`
-
-## Cloud Provider Specific Notes
-
-### AKS (Azure Kubernetes Service)
-- Uses Azure Container Registry or GitHub Container Registry
-- Supports Azure Application Gateway Ingress Controller
-
-### EKS (Amazon Elastic Kubernetes Service)
-- Uses Amazon ECR or GitHub Container Registry
-- Supports AWS Load Balancer Controller
-
-### GKE (Google Kubernetes Engine)
-- Uses Google Container Registry or GitHub Container Registry
-- Supports Google Cloud Load Balancer
-
-### OpenShift
-- Uses OpenShift internal registry or external registry
-- Uses Routes instead of Ingress for external access
-- Supports OpenShift-specific security contexts 
