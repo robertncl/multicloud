@@ -1,0 +1,18 @@
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /apps/nodejs-app
+    schedule: {interval: weekly}
+    cooldown: {default-days: 3}
+  - package-ecosystem: docker
+    directory: /apps/nodejs-app
+    schedule: {interval: weekly}
+    cooldown: {default-days: 3}
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: {interval: weekly}
+    cooldown: {default-days: 3}
+  - package-ecosystem: terraform
+    directories: [/terraform/aks, /terraform/eks, /terraform/gke, /terraform/bootstrap/aws, /terraform/bootstrap/azure, /terraform/bootstrap/gcp]
+    schedule: {interval: weekly}
+    cooldown: {default-days: 3}

@@ -1,0 +1,38 @@
+# Admission control: only images from this repository, and only by digest.
+# Signatures are verified by the deploy workflow before it applies anything;
+# verifying them again in the cluster needs Kyverno or sigstore policy-controller.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: multicloud-trusted-images
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: [v1]
+      operations: [CREATE, UPDATE]
+      resources: [pods, pods/ephemeralcontainers]
+  variables:
+  - name: images
+    expression: >-
+      object.spec.containers.map(c, c.image)
+      + object.spec.?initContainers.orValue([]).map(c, c.image)
+      + object.spec.?ephemeralContainers.orValue([]).map(c, c.image)
+  validations:
+  - expression: >-
+      variables.images.all(i,
+      i.matches('^ghcr[.]io/robertncl/multicloud/[a-z0-9._/-]+@sha256:[a-f0-9]{64}$'))
+    message: Images must come from ghcr.io/robertncl/multicloud and be pinned by sha256 digest.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: multicloud-trusted-images
+spec:
+  policyName: multicloud-trusted-images
+  validationActions: [Deny, Audit]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        multicloud.dev/image-policy: enforced

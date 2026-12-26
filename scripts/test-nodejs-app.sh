@@ -5,6 +5,8 @@
 
 set -e
 
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
 # Colors for output
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -38,12 +40,12 @@ command_exists() {
 test_local_app() {
     print_status "Testing local Node.js application..."
     
-    cd apps/nodejs-app
+    cd "$ROOT/apps/nodejs-app"
     
     # Check if node_modules exists
     if [ ! -d "node_modules" ]; then
         print_status "Installing dependencies..."
-        npm install
+        npm ci
     fi
     
     # Run tests
@@ -92,7 +94,7 @@ test_local_app() {
 test_docker_app() {
     print_status "Testing Docker container..."
     
-    cd apps/nodejs-app
+    cd "$ROOT/apps/nodejs-app"
     
     # Build Docker image
     print_status "Building Docker image..."
@@ -131,43 +133,18 @@ test_docker_app() {
 
 # Function to validate Kubernetes manifests
 validate_k8s_manifests() {
-    print_status "Validating Kubernetes manifests..."
-    
-    # Check if kubectl is available
+    print_status "Rendering Kubernetes manifests..."
+
     if ! command_exists kubectl; then
-        print_warning "kubectl not found, skipping manifest validation"
-        return
+        print_error "kubectl not found"
+        return 1
     fi
-    
-    # Validate deployment
-    if kubectl apply --dry-run=client -f k8s/nodejs-app/deployment.yaml > /dev/null 2>&1; then
-        print_success "Deployment manifest is valid"
-    else
-        print_error "Deployment manifest validation failed"
-    fi
-    
-    # Validate service
-    if kubectl apply --dry-run=client -f k8s/nodejs-app/service.yaml > /dev/null 2>&1; then
-        print_success "Service manifest is valid"
-    else
-        print_error "Service manifest validation failed"
-    fi
-    
-    # Validate ingress
-    if kubectl apply --dry-run=client -f k8s/nodejs-app/ingress.yaml > /dev/null 2>&1; then
-        print_success "Ingress manifest is valid"
-    else
-        print_error "Ingress manifest validation failed"
-    fi
-    
-    # Validate HPA
-    if kubectl apply --dry-run=client -f k8s/nodejs-app/hpa.yaml > /dev/null 2>&1; then
-        print_success "HPA manifest is valid"
-    else
-        print_error "HPA manifest validation failed"
-    fi
-    
-    print_success "Kubernetes manifest validation completed"
+
+    local rendered
+    rendered="$(mktemp -d)"
+    "$ROOT/scripts/ci/render-all.sh" "$rendered"
+    rm -rf "$rendered"
+    print_success "All platforms and environments render"
 }
 
 # Function to show usage
@@ -211,4 +188,4 @@ case "${1:-help}" in
         ;;
 esac
 
-print_success "Test script completed successfully!" 
+print_success "Test script completed successfully!"

@@ -4,7 +4,9 @@ npm-debug.log
 .gitignore
 README.md
 .env
+.env.*
 .nyc_output
 coverage
+test
 .DS_Store
-*.log 
+*.log

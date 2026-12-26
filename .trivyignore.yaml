@@ -1,0 +1,22 @@
+# Accepted findings. Each needs a reason.
+misconfigurations:
+  - id: AZU-0012
+    paths: [bootstrap/azure/main.tf, terraform/bootstrap/azure/main.tf]
+    statement: GitHub-hosted runners have no fixed addresses. Shared keys are off, so access needs an Entra ID token with a role on the container.
+  - id: AZU-0057
+    paths: [bootstrap/azure/main.tf, terraform/bootstrap/azure/main.tf]
+    statement: Concerns queue logging; the account only holds blobs.
+  - id: AZU-0060
+    paths: [bootstrap/azure/main.tf, terraform/bootstrap/azure/main.tf]
+    statement: Platform-managed encryption keys are accepted for state.
+  - id: AZU-0061
+    paths: [bootstrap/azure/main.tf, terraform/bootstrap/azure/main.tf]
+    statement: Single-layer encryption at rest is accepted for state.
+  - id: KSV-0048
+    statement: The CI deployer role exists to manage this one namespace's Deployment.
+  - id: KSV-0049
+    statement: The CI deployer role manages the app's non-secret ConfigMap in one namespace.
+  - id: KSV-0056
+    statement: The CI deployer role manages the app's Service and Ingress in one namespace; it cannot touch NetworkPolicies.
+  - id: KSV-0125
+    statement: ghcr.io is the project's registry; admission policy limits images to this repository by digest.

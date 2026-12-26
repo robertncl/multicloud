@@ -1,32 +1,28 @@
-# Use official Node.js runtime as base image
-FROM node:18-alpine
+# Base image is pinned by digest; Dependabot proposes updates.
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS deps
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
 
-# Set working directory
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f
+ENV NODE_ENV=production
 WORKDIR /app
 
-# Copy package files
-COPY package*.json ./
+# Package managers are not needed at runtime.
+RUN apk upgrade --no-cache && \
+    rm -rf /usr/local/lib/node_modules /usr/local/bin/npm /usr/local/bin/npx \
+           /usr/local/bin/corepack /usr/local/bin/yarn* /opt/yarn*
 
-# Install dependencies
-RUN npm ci --only=production && npm cache clean --force
+# Files stay owned by root, so the running process cannot modify its own code.
+COPY --from=deps /app/node_modules ./node_modules
+COPY package.json app.js ./
 
-# Copy application code
-COPY . .
+# Numeric so Kubernetes can verify runAsNonRoot.
+USER 10001:10001
 
-# Create non-root user for security
-RUN addgroup -g 1001 -S nodejs && \
-    adduser -S nodejs -u 1001
-
-# Change ownership of the app directory
-RUN chown -R nodejs:nodejs /app
-USER nodejs
-
-# Expose port
 EXPOSE 3000
 
-# Health check
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-  CMD node -e "require('http').get('http://localhost:3000/health', (res) => { process.exit(res.statusCode === 200 ? 0 : 1) })"
+  CMD ["node", "-e", "require('http').get('http://127.0.0.1:3000/health', (res) => process.exit(res.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"]
 
-# Start the application
-CMD ["node", "app.js"] 
+CMD ["node", "app.js"]
